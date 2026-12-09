@@ -4,9 +4,21 @@
 #include "memory.hpp"
 
 namespace gpusim {
+namespace {
 
-Warp::Warp(std::uint32_t id, std::uint32_t base_tid, std::uint32_t thread_count)
-    : id_(id), base_tid_(base_tid) {
+// Registers use 32-bit two's-complement arithmetic with wraparound.
+std::int32_t register_value(std::uint32_t bits) {
+    constexpr auto max = std::numeric_limits<std::int32_t>::max();
+    if (bits <= static_cast<std::uint32_t>(max)) {
+        return static_cast<std::int32_t>(bits);
+    }
+    return static_cast<std::int32_t>(static_cast<std::int64_t>(bits) - (1LL << 32));
+}
+
+}  // namespace
+
+Warp::Warp(std::uint32_t, std::uint32_t base_tid, std::uint32_t thread_count)
+    : base_tid_(base_tid) {
     // A warp launched with fewer than 32 live threads — the tail of a block
     // whose size is not a multiple of the warp size — starts partially masked.
     //
@@ -26,9 +38,15 @@ Warp::Warp(std::uint32_t id, std::uint32_t base_tid, std::uint32_t thread_count)
 
 bool Warp::step(const std::vector<Instruction>& program, Memory& mem,
                 Counters& counters) {
-    if (done_ || pc_ >= program.size()) {
-        done_ = true;
+    if (done_) {
         return false;
+    }
+    reconverge();
+    while (pc_ >= program.size()) {
+        if (!finish_path()) {
+            return false;
+        }
+        reconverge();
     }
 
     const Instruction& inst = program[pc_];
@@ -41,6 +59,12 @@ bool Warp::step(const std::vector<Instruction>& program, Memory& mem,
     counters.instructions_issued++;
     counters.lanes_active += active_.count();
     counters.lane_slots += kWarpSize;
+    if (!divergence_stack_.empty()) {
+        counters.divergent_lane_cycles += kWarpSize - active_.count();
+    }
+    if (inst.op == Op::Exit) {
+        return finish_path();
+    }
 
     // Control flow is handled at warp granularity, before the per-lane pass,
     // because it modifies the mask and the PC rather than any lane's registers.
@@ -72,21 +96,32 @@ void Warp::execute_lane(const Instruction& inst, std::uint32_t lane, Memory&,
     ThreadState& t = threads_[lane];
 
     switch (inst.op) {
+        case Op::Li:
+            t.regs[inst.rd] = inst.imm;
+            break;
+        case Op::And:
+            t.regs[inst.rd] = t.regs[inst.rs1] & t.regs[inst.rs2];
+            break;
         case Op::Add:
-            t.regs[inst.rd] = t.regs[inst.rs1] + t.regs[inst.rs2];
+            t.regs[inst.rd] = register_value(static_cast<std::uint32_t>(t.regs[inst.rs1]) +
+                                             static_cast<std::uint32_t>(t.regs[inst.rs2]));
             break;
         case Op::Mul:
-            t.regs[inst.rd] = t.regs[inst.rs1] * t.regs[inst.rs2];
+            t.regs[inst.rd] = register_value(static_cast<std::uint32_t>(t.regs[inst.rs1]) *
+                                             static_cast<std::uint32_t>(t.regs[inst.rs2]));
             break;
         case Op::Fma:
-            t.regs[inst.rd] += t.regs[inst.rs1] * t.regs[inst.rs2];
+            t.regs[inst.rd] = register_value(
+                static_cast<std::uint32_t>(t.regs[inst.rd]) +
+                static_cast<std::uint32_t>(t.regs[inst.rs1]) *
+                    static_cast<std::uint32_t>(t.regs[inst.rs2]));
             break;
         case Op::SetLt:
             t.preds[inst.pd] = t.regs[inst.rs1] < t.regs[inst.rs2];
             break;
         case Op::TidX:
             t.regs[inst.rd] =
-                static_cast<std::int32_t>(base_tid_ + lane);
+                register_value(base_tid_ + lane);
             break;
         case Op::Exit:
         case Op::Nop:

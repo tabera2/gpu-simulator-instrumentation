@@ -56,27 +56,48 @@ void Warp::handle_control_flow(const Instruction& inst, Counters& counters) {
     // here rather than left to iteration order. Determinism matters: step 8
     // diffs traces against a golden run.
     counters.branches_divergent++;
-    counters.divergent_lane_cycles += (kWarpSize - active_.count());
-
     divergence_stack_.push_back(
-        DivergenceEntry{taken, static_cast<std::uint32_t>(inst.imm)});
+        DivergenceEntry{taken, {}, static_cast<std::uint32_t>(inst.imm), inst.join});
 
     active_ = fall_through;
     ++pc_;
 }
 
-// Called when a path completes. Pops the deferred path, or reconverges.
-bool Warp::pop_divergence() {
-    if (divergence_stack_.empty()) {
-        return false;
+void Warp::reconverge() {
+    while (!divergence_stack_.empty() && pc_ == divergence_stack_.back().join) {
+        auto& entry = divergence_stack_.back();
+        if (entry.deferred.any()) {
+            entry.arrived = active_;
+            active_ = entry.deferred;
+            entry.deferred.reset();
+            pc_ = entry.target;
+        } else {
+            active_ |= entry.arrived;
+            divergence_stack_.pop_back();
+        }
     }
+}
 
-    const DivergenceEntry entry = divergence_stack_.back();
-    divergence_stack_.pop_back();
-
-    active_ = entry.mask;
-    pc_ = entry.reconverge_pc;
-    return true;
+bool Warp::finish_path() {
+    while (!divergence_stack_.empty()) {
+        auto& entry = divergence_stack_.back();
+        if (entry.deferred.any()) {
+            active_ = entry.deferred;
+            entry.deferred.reset();
+            pc_ = entry.target;
+            return true;
+        }
+        if (entry.arrived.any()) {
+            active_ = entry.arrived;
+            pc_ = entry.join;
+            divergence_stack_.pop_back();
+            return true;
+        }
+        divergence_stack_.pop_back();
+    }
+    done_ = true;
+    active_.reset();
+    return false;
 }
 
 }  // namespace gpusim

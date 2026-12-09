@@ -1,6 +1,9 @@
 #include "memory.hpp"
 
+#include <algorithm>
 #include <set>
+
+#include "warp.hpp"
 
 #include "counters.hpp"
 
@@ -28,6 +31,7 @@ void Warp::handle_memory(const Instruction& inst, Memory& mem,
                          Counters& counters) {
     // Collect the address every active lane wants.
     std::set<std::uint32_t> blocks;
+    std::set<std::uint32_t> distinct_words;
     std::uint32_t lanes_participating = 0;
 
     for (std::uint32_t lane = 0; lane < kWarpSize; ++lane) {
@@ -36,13 +40,15 @@ void Warp::handle_memory(const Instruction& inst, Memory& mem,
         }
         ++lanes_participating;
 
-        const std::uint32_t addr = static_cast<std::uint32_t>(
-            threads_[lane].regs[inst.rs1] + inst.imm);
+        const std::uint32_t addr = static_cast<std::uint32_t>(threads_[lane].regs[inst.rs1]) +
+            static_cast<std::uint32_t>(inst.imm);
 
         // Integer division by the transaction size gives the block index.
         // Two addresses in the same block are served by one transaction, which
         // is the entire coalescing rule.
         blocks.insert(addr / kTransactionBytes);
+        blocks.insert((addr + 3) / kTransactionBytes);
+        distinct_words.insert(addr);
     }
 
     if (lanes_participating == 0) {
@@ -58,20 +64,21 @@ void Warp::handle_memory(const Instruction& inst, Memory& mem,
     counters.memory_transactions += transactions;
     counters.memory_lanes += lanes_participating;
 
-    // The ideal for this access: how few transactions COULD have served these
-    // lanes if the addresses were packed. Recording it alongside the actual
+    // The ideal for this access: how few transactions could have served the
+    // distinct words if packed. Recording it alongside the actual
     // count means the counter reports an efficiency, not a raw number that
     // requires knowing the kernel to interpret.
-    const std::uint32_t ideal =
-        (lanes_participating * 4 + kTransactionBytes - 1) / kTransactionBytes;
+    const auto packed = (distinct_words.size() * 4 + kTransactionBytes - 1) /
+                        kTransactionBytes;
+    const auto ideal = std::min(packed, blocks.size());
     counters.memory_transactions_ideal += ideal;
 
     for (std::uint32_t lane = 0; lane < kWarpSize; ++lane) {
         if (!active_.test(lane)) {
             continue;
         }
-        const std::uint32_t addr = static_cast<std::uint32_t>(
-            threads_[lane].regs[inst.rs1] + inst.imm);
+        const std::uint32_t addr = static_cast<std::uint32_t>(threads_[lane].regs[inst.rs1]) +
+            static_cast<std::uint32_t>(inst.imm);
 
         if (inst.op == Op::Load) {
             threads_[lane].regs[inst.rd] = mem.read_word(addr);

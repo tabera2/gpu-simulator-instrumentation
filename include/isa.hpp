@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 
 namespace gpusim {
 
@@ -26,10 +27,11 @@ enum class Op : std::uint8_t {
     Jump,     // unconditional jump to imm
     TidX,     // rd = thread index within the block
     Exit,
+    Li,       // rd = imm
+    And,      // rd = rs1 & rs2
 };
 
-// One instruction. Fixed 8-byte encoding so the fetch stage's cost is constant
-// and the trace format is trivially diffable.
+// Decoded instruction. A branch may name an explicit reconvergence point.
 struct Instruction {
     Op op;
     std::uint8_t rd;
@@ -37,6 +39,7 @@ struct Instruction {
     std::uint8_t rs2;
     std::uint8_t pd;   // predicate register index, for SetLt / Branch
     std::int32_t imm;
+    std::uint32_t join = std::numeric_limits<std::uint32_t>::max();
 };
 
 // Per-thread architectural state.

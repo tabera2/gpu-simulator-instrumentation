@@ -16,24 +16,30 @@ namespace gpusim {
 // about how many bits in this mask are set, averaged over time.
 using ActiveMask = std::bitset<kWarpSize>;
 
+class Memory;
+struct Counters;
+
 class Warp {
 public:
     Warp(std::uint32_t id, std::uint32_t base_tid, std::uint32_t thread_count);
 
     // Execute one instruction across all active lanes. Returns false when the
     // warp has exited.
-    bool step(const std::vector<Instruction>& program, class Memory& mem,
-              class Counters& counters);
+    bool step(const std::vector<Instruction>& program, Memory& mem,
+              Counters& counters);
 
     bool done() const noexcept { return done_; }
     std::uint32_t pc() const noexcept { return pc_; }
     const ActiveMask& active() const noexcept { return active_; }
 
 private:
+    void handle_control_flow(const Instruction& inst, Counters& counters);
+    void handle_memory(const Instruction& inst, Memory& mem, Counters& counters);
+    bool finish_path();
+    void reconverge();
     void execute_lane(const Instruction& inst, std::uint32_t lane, Memory& mem,
                       Counters& counters);
 
-    std::uint32_t id_;
     std::uint32_t base_tid_;
     std::uint32_t pc_{0};
     bool done_{false};
@@ -45,8 +51,10 @@ private:
     // the class is visible from the start: divergence is not a feature bolted
     // on later, it is intrinsic to how a SIMT machine executes.
     struct DivergenceEntry {
-        ActiveMask mask;
-        std::uint32_t reconverge_pc;
+        ActiveMask deferred;
+        ActiveMask arrived;
+        std::uint32_t target;
+        std::uint32_t join;
     };
     std::vector<DivergenceEntry> divergence_stack_;
 };
